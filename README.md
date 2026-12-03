@@ -113,10 +113,9 @@ Located in `~/.local/bin`:
 - `<prefix>t` - Swap this window with another (prompts for the window index)
 - `<prefix>G` - Review this branch in a side pane: `git-branch-review` (fetch, soft reset to the merge-base with origin's default branch, nvim `:Git`; branch restored on quit)
 - `<prefix>w` - Tree view of sessions/windows (Claude windows coloured, see below)
-- `<prefix>T` - Pin / unpin this window's Claude thread (`^`), same as `ctrl-t` in the inbox; the label defaults to Claude's task summary (edit it with `ctrl-e` in the inbox's pinned view)
+- `<prefix>T` - Pin / unpin this window's Claude thread (`^`), same as `ctrl-t` in the inbox; the label defaults to Claude's task summary
 - `<prefix>Z` - Snooze this thread, pre-filled with the last snooze you used (4h the first time), so Enter repeats it (`30m`, `2h`, `14:30`, `9am`, `tomorrow`, `tomorrow 8am`, `mon`, `tonight`; `wake` wakes)
-- `<prefix>S` - Settle this thread after a y/n (done with it; keeps the window); on a settled thread it unsettles instead
-- `<prefix>X` - Settle this thread and kill the window (asks y/n)
+- `<prefix>S` - Settle this thread and kill the window after a y/n; on a settled thread it unsettles instead
 - `<prefix>R` - Restore windows after a reboot / tmux restart (see Restore below)
 - `<prefix>i` - Claude inbox: inbox / pinned / snoozed / settled views over every thread, including closed ones (see Claude threads below)
 
@@ -148,11 +147,11 @@ Claude Code config isn't stowed (`~/.claude/settings.json` is rewritten by Claud
   - **Settled** (dim): you're done with it; it leaves the active views but stays resumable. Closing a window does **not** settle. Threads idle more than 3 days auto-settle (`CLAUDE_THREADS_SETTLE_DAYS`, or `SETTLE_DAYS=` in `~/.local/state/claude-threads/config`); windows are never killed automatically. Typing a prompt into a settled thread un-settles it; so does `<prefix>S` on its window, or `ctrl-s` on it in the inbox's settled or pinned view, which is the way back for closed threads and auto-settled ones. Settling keeps pins and clears snoozes
   - **Inbox** (`<prefix>i`, `claude-threads inbox`): an fzf popup over the registry rather than tmux windows, so closed threads are listed too (`↺ closed`; Enter jumps to a live window, or resumes a closed thread with its original launch flags in the tmux session it was last in, recreating that session if it's gone). `tab` / `shift-tab` cycle four views, shown in the footer:
     - **inbox**: unsettled threads, minus snoozed ones unless they need approval (the footer counts them). Order: woken by their snooze timer in the last hour (`woke`), then pinned, then failed > needs approval > done > idle > running, newest first
-    - **pinned**: every pin, settled or snoozed included, in the order you pinned them; `ctrl-e` edits the label
+    - **pinned**: every pin, settled or snoozed included, in the order you pinned them
     - **snoozed**: soonest wake first
     - **settled**: most recently settled first, manual or auto. This is also the history browser: the sweep backfills every transcript, so every past session is here
     - Rows show the tmux window name in brackets (searchable) and wrap when they're too long; the preview takes 40% of the width, and `ctrl-/` moves it to the bottom, hides it, or brings it back
-    - Keys in every view: Enter open/resume, `ctrl-s` settle (asks y/n) or, on a settled thread, unsettle; `ctrl-z` snooze (Enter takes the last snooze you used; `wake` wakes); `ctrl-t` pin/unpin. Runs a sweep first if the last one is over 5 minutes old
+    - Keys in every view: Enter open/resume, `ctrl-s` settle and close its window (asks y/n) or, on a settled thread, unsettle; `ctrl-x` (settled view only) deletes the thread forever (asks twice); `ctrl-z` snooze (Enter takes the last snooze you used; `wake` wakes); `ctrl-t` pin/unpin. Runs a sweep first if the last one is over 5 minutes old
   - **Restore** (`<prefix>R`, `claude-threads restore`): once a minute the status bar tick snapshots every tmux window (session, index, name, directory, Claude session) to `~/.local/state/claude-threads/tmux-snapshots/<server pid>.tsv`, and records the launch flags of every live Claude. After a reboot or `tmux kill-server`, `<prefix>R` lists the last snapshot of the server that's gone and, after a y/n, recreates its sessions and windows in order: Claude threads resume with their flags and pin; other windows come back as a shell in their directory (one pane each; split layouts aren't kept). Settled threads, deleted transcripts and anything already open are skipped. Attaching shows a hint when there's something to restore. `--dry-run` only lists, `--claude-only` skips plain windows. Single threads can also be resumed one at a time from the inbox, including settled ones
   - After `claude --resume` (`claude-restart-all`, restore, reopen) the window gets its done / failed colour back
   - **Sweep** (`claude-threads sweep`): backfills sessions from `~/.claude/projects/*/*.jsonl`, marks sessions whose Claude process died without `SessionEnd` as closed, and auto-settles. Runs at most hourly after a `Stop`, and on tmux `client-attached` at most every 30 minutes

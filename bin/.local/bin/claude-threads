@@ -35,8 +35,8 @@ Usage:
                                                   rebuild windows from the last snapshot of a tmux server that is gone; <prefix>R
   claude-threads inbox                            fzf over the registry (open, settle, snooze, pin); <prefix>i / W
                                                   views inbox / pinned / snoozed / settled, cycled with tab / shift-tab
-                  [--rows [--view NAME] | --footer | --cycle next|previous | --settle-key T | --snooze-key T | --label-key T
-                   | --delete-key T | --settle-kill-key T | --ctrl-x-bind T]
+                  [--rows [--view NAME] | --footer | --cycle next|previous | --settle-key T | --snooze-key T
+                   | --delete-key T | --ctrl-x-bind T]
 
 Environment / config ($STATE/claude-threads/config, KEY=VALUE lines; env wins):
   CLAUDE_THREADS_SETTLE_DAYS (SETTLE_DAYS)     auto-settle threads inactive this long (default 3)
@@ -1629,11 +1629,11 @@ def restore_from_snapshot(arguments):
 # commands as $FZF_PROMPT.
 INBOX_VIEWS = ("inbox", "pinned", "snoozed", "settled")
 INBOX_VIEW_PROMPTS = {view: f"{view}> " for view in INBOX_VIEWS}
-INBOX_COMMON_KEYS = "enter: open/resume   ctrl-s: settle   ctrl-x: settle + close window   ctrl-z: snooze   ctrl-t: pin/unpin"
+INBOX_COMMON_KEYS = "enter: open/resume   ctrl-s: settle + close window   ctrl-z: snooze   ctrl-t: pin/unpin"
 INBOX_VIEW_HEADERS = {
     "inbox": INBOX_COMMON_KEYS,
-    "pinned": "enter: open/resume   ctrl-s: settle/unsettle   ctrl-x: settle + close window   ctrl-z: snooze   ctrl-t: unpin   ctrl-e: edit label",
-    "snoozed": "enter: open/resume   ctrl-s: settle   ctrl-x: settle + close window   ctrl-z: new time or wake   ctrl-t: pin/unpin",
+    "pinned": "enter: open/resume   ctrl-s: settle + close / unsettle   ctrl-z: snooze   ctrl-t: unpin",
+    "snoozed": "enter: open/resume   ctrl-s: settle + close window   ctrl-z: new time or wake   ctrl-t: pin/unpin",
     "settled": "enter: open/resume   ctrl-s: unsettle   ctrl-z: snooze   ctrl-t: pin/unpin   ctrl-x: DELETE forever",
 }
 INBOX_SWEEP_MAX_AGE_SECONDS = 300
@@ -1809,15 +1809,6 @@ def inbox_snooze_key(target):
         time.sleep(1.5)
 
 
-def inbox_label_key(target):
-    session_id, _ = resolve_target(target)
-    thread = load_thread(session_id) or {}
-    new_label = read_line_from_terminal(f"Label [{thread_title(thread)}]: ")
-    if new_label:
-        update_thread(session_id, lambda thread: thread.update(pin_label=new_label))
-        mirror_to_window(session_id)
-
-
 def inbox_delete_key(target):
     """Errors are held on screen: execute() hides the tmux status line behind the popup."""
     try:
@@ -1902,29 +1893,21 @@ def command_inbox(arguments):
         print(inbox_switch_actions(INBOX_VIEWS[(INBOX_VIEWS.index(view) + step) % len(INBOX_VIEWS)]))
         return
     if arguments[:1] == ["--settle-key"] and target:
-        # ctrl-s: settle after y/n; on a settled thread it unsettles without asking (it's the undo).
+        # ctrl-s: settle and close its windows after y/n; on a settled thread it unsettles without asking (it's the undo).
         session_id, _ = resolve_target(target)
         if (load_thread(session_id) or {}).get("settled"):
             command_unsettle([target])
         else:
-            command_settle([target, "--confirm"])
+            command_settle([target, "--kill", "--confirm"])
         return
     if arguments[:1] == ["--snooze-key"] and target:
         inbox_snooze_key(target)
         return
-    if arguments[:1] == ["--label-key"] and target:
-        inbox_label_key(target)
-        return
     if arguments[:1] == ["--ctrl-x-bind"]:
-        # ctrl-x mirrors <prefix>X: settle and close the window (y/n). In the settled view, where everything is
-        # settled already, it deletes the thread forever (two confirmations). target is fzf's {1}: thread:<id>.
+        # ctrl-x deletes forever (two confirmations), only in the settled view. target is fzf's {1}: thread:<id>.
         session_id = target.removeprefix("thread:")
-        if SESSION_ID_PATTERN.match(session_id):
-            key_action = "--delete-key" if view == "settled" else "--settle-kill-key"
-            print(f"execute(claude-threads inbox {key_action} thread:{session_id})+reload(claude-threads inbox --rows)")
-        return
-    if arguments[:1] == ["--settle-kill-key"] and target:
-        command_settle([target, "--kill", "--confirm"])
+        if view == "settled" and SESSION_ID_PATTERN.match(session_id):
+            print(f"execute(claude-threads inbox --delete-key thread:{session_id})+reload(claude-threads inbox --rows)")
         return
     if arguments[:1] == ["--delete-key"] and target:
         inbox_delete_key(target)
@@ -1955,7 +1938,6 @@ def command_inbox(arguments):
          "--bind", f"ctrl-s:execute(claude-threads inbox --settle-key {{1}})+{reload_rows}",
          "--bind", f"ctrl-z:execute(claude-threads inbox --snooze-key {{1}})+{reload_rows}",
          "--bind", f"ctrl-t:execute-silent(claude-threads toggle-pin {{1}})+{reload_rows}",
-         "--bind", f"ctrl-e:execute(claude-threads inbox --label-key {{1}})+{reload_rows}",
          "--bind", "ctrl-x:transform(claude-threads inbox --ctrl-x-bind {1})",
          "--wrap=word", "--bind", "ctrl-/:change-preview-window(down,45%|hidden|right,40%)",
          "--preview", "claude-threads show {1}", "--preview-window=right,40%,wrap"],
