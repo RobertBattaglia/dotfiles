@@ -46,6 +46,7 @@ The repository uses GNU Stow's directory structure where each top-level director
 - `tmux/.config/tmux/` - Contains `tmux.conf`
 - `nvim/.config/nvim/` - Git submodule pointing to kickstart.nvim fork
 - `bin/.local/bin/` - Custom executable scripts
+- `claude/.claude/` - Claude Code `statusline-command.sh` (context tokens vs autocompact limit, prompt cache TTL and warm/cold time left, session cache hit rate). `settings.json` is not tracked; it needs `"statusLine": {"type": "command", "command": "bash ~/.claude/statusline-command.sh", "refreshInterval": 60}`
 
 ## Stow Management
 
