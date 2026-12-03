@@ -6,3 +6,6 @@
 **/.claude/settings.local.json
 # Local git worktrees
 worktree/
+
+# Personal, uncommitted Claude Code instructions
+CLAUDE.local.md
