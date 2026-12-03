@@ -38,7 +38,8 @@ carry_flags() {
   read -r -a args <<<"$(ps -o args= -p "$pid")"
   for ((i = 0; i < ${#args[@]}; i++)); do
     case "${args[i]}" in
-      --permission-mode|--model|--add-dir|--agent) out+=("${args[i]}" "${args[i+1]:-}"); ((i++)) ;;
+      --permission-mode|--model|--add-dir|--agent|--settings) out+=("${args[i]}" "${args[i+1]:-}"); ((i++)) ;;
+      --permission-mode=*|--model=*|--add-dir=*|--agent=*|--settings=*) out+=("${args[i]}") ;;
       --dangerously-skip-permissions|--chrome|--verbose) out+=("${args[i]}") ;;
     esac
   done
