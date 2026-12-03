@@ -109,6 +109,7 @@ git submodule update --remote
 - Loads nvm (Node Version Manager)
 - Includes terraform bash completion
 - Alias: `opengit` - Opens current git remote in Chrome
+- Alias: `claude5m` - Starts Claude Code with the 5-minute prompt cache TTL (the user settings default to 1h)
 - Sources `.zsh_profile` which adds `~/.local/bin` and `/opt/nvim-linux-x86_64/bin` to PATH
 - Sets `GPG_TTY=$(tty)` for GPG signing
 

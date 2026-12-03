@@ -107,6 +107,7 @@ alias opengit="open -a \"Google Chrome\" \"https://\$(git remote -v | head -1 | 
 # alias zshconfig="mate ~/.zshrc"
 # alias ohmyzsh="mate ~/.oh-my-zsh"
 alias jdtls="~/dotfiles/nvim/.config/nvim/ftplugin/jdtls-wrapper"
+alias claude5m="claude --settings '{\"promptCacheTtl\":\"5m\"}'"
 
 source ~/.zsh_profile
 

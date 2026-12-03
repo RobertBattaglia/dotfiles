@@ -697,7 +697,7 @@ def launch_flags_from_arguments(process_arguments):
     argument_index = 0
     while argument_index < len(process_arguments):
         argument = process_arguments[argument_index]
-        if argument in ("--permission-mode", "--model", "--add-dir", "--agent") and argument_index + 1 < len(process_arguments):
+        if argument in ("--permission-mode", "--model", "--add-dir", "--agent", "--settings") and argument_index + 1 < len(process_arguments):
             carried_flags += [argument, process_arguments[argument_index + 1]]
             argument_index += 1
         elif argument in ("--dangerously-skip-permissions", "--chrome", "--verbose"):
