@@ -26,8 +26,8 @@ Usage:
   claude-threads unsettle <target>
   claude-threads delete <target> [--yes]          PERMANENT: removes the registry entry, transcript, subagent logs,
                                                   file history; settled, closed threads only; asks twice unless --yes
-  claude-threads prune [--dry-run]                delete empty threads (nothing but /clear-style commands, or no
-                                                  transcript ever written) once closed; sweep does this automatically
+  claude-threads prune [--dry-run]                delete empty threads (nothing but /clear-style commands) and ones
+                                                  whose transcript is gone, once closed; sweep does this automatically
   claude-threads sweep [--if-older-than SECONDS]  backfill transcripts, detect closed sessions, auto-settle
   claude-threads snapshot                         record tmux windows + Claude launch flags (claude-threads-tick, every 60s)
   claude-threads restore [--dry-run] [--yes] [--claude-only] [--hint] [--pause]
@@ -40,7 +40,7 @@ Usage:
 Environment / config ($STATE/claude-threads/config, KEY=VALUE lines; env wins):
   CLAUDE_THREADS_SETTLE_DAYS (SETTLE_DAYS)     auto-settle threads inactive this long (default 3)
   CLAUDE_SNOOZE_MORNING_HOUR (MORNING_HOUR)    hour used for "tomorrow" / weekdays with no time (default 9)
-  CLAUDE_THREADS_PRUNE_EMPTY_HOURS (PRUNE_EMPTY_HOURS)   sweep deletes empty closed threads idle this long
+  CLAUDE_THREADS_PRUNE_EMPTY_HOURS (PRUNE_EMPTY_HOURS)   sweep deletes empty/unresumable closed threads idle this long
                                                   (default 1; 0 turns auto-pruning off)
 """
 import datetime
@@ -957,7 +957,7 @@ def command_unsettle(arguments):
     notify(f"Unsettled: {thread_title(thread)}")
 
 
-# ---------------------------------------------------------------- delete: permanent removal + pruning empty threads
+# ---------------------------------------------------------------- delete: permanent removal + pruning empty/unresumable threads
 
 # User entries that start with one of these never reached the model: slash commands (/clear, /model, ...), their
 # output, and !bash-mode input/output.
@@ -994,12 +994,12 @@ def transcript_has_conversation(transcript_path):
     return False
 
 
-def thread_is_empty(thread):
-    """Nothing worth keeping: an empty transcript, or a hook-only thread whose transcript never existed
-    (sweep records transcript_mtime whenever it sees one, so its absence means Claude never wrote it)."""
+def thread_is_disposable(thread):
+    """Nothing worth keeping: an empty transcript, or a transcript that is gone (never written, or deleted along with
+    e.g. a removed worktree), so the thread can't be resumed."""
     transcript_path = thread.get("transcript_path")
-    if transcript_path and os.path.exists(transcript_path):
-        return not transcript_has_conversation(transcript_path)
+    if transcript_path:
+        return not os.path.exists(transcript_path) or not transcript_has_conversation(transcript_path)
     return thread.get("source") == "hook" and "transcript_mtime" not in thread and not thread.get("title")
 
 
@@ -1075,7 +1075,7 @@ def command_delete(arguments):
 
 
 def prunable_threads(current_time=None, live_sessions=None):
-    """Empty, closed threads idle for PRUNE_EMPTY_HOURS. Pinned threads are kept: a pin is a deliberate choice."""
+    """Empty or unresumable, closed threads idle for PRUNE_EMPTY_HOURS. Pinned threads are kept: a pin is a deliberate choice."""
     current_time = current_time or now_epoch()
     live_sessions = live_claude_processes() if live_sessions is None else live_sessions
     idle_seconds = PRUNE_EMPTY_HOURS * 3600
@@ -1086,7 +1086,7 @@ def prunable_threads(current_time=None, live_sessions=None):
                 or deletion_blocker(session_id, thread, live_sessions)
                 or current_time - (thread.get("last_activity_at") or thread.get("started_at") or 0) < idle_seconds):
             continue
-        if thread_is_empty(thread):
+        if thread_is_disposable(thread):
             prunable.append(thread)
     return prunable
 
@@ -1110,7 +1110,7 @@ def command_prune(arguments):
     for thread in pruned:
         print(f"{'would delete' if dry_run else 'deleted'}  {thread['session_id'][:8]}  "
               f"{format_age(thread.get('last_activity_at')):>4}  {shorten_home(thread.get('cwd')):<40}  {thread_title(thread)}")
-    print(f"{len(pruned)} empty thread{'s' if len(pruned) != 1 else ''} {'would be ' if dry_run else ''}deleted")
+    print(f"{len(pruned)} empty/unresumable thread{'s' if len(pruned) != 1 else ''} {'would be ' if dry_run else ''}deleted")
 
 
 # ---------------------------------------------------------------- sweep: backfill + reconcile + auto-settle
@@ -1223,7 +1223,7 @@ def sweep_registry():
 
         update_thread(session_id, merge_backfill)
 
-    # 2. Permanently delete empty threads (a /clear nobody typed into, a session that never wrote a transcript).
+    # 2. Permanently delete empty or unresumable threads (an untouched /clear, a transcript never written or deleted).
     prune_empty_threads(live_sessions)
 
     # 3. Reconcile liveness and auto-settle.
