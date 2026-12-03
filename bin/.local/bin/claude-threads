@@ -9,7 +9,8 @@ Targets: @<window_id> | %<pane_id> | thread:<session_id> | <session_id or unique
 
 Usage:
   claude-threads list [--json]                    all threads, pinned first, newest activity first
-  claude-threads show <target>                    metadata + recent prompts (fzf preview)
+  claude-threads show <target>                    metadata, prompt cache, usage, recap, recent prompts (fzf preview)
+  claude-threads usage-refresh [--if-older-than SECONDS]   cache `ccusage session --json` for show (the inbox runs it)
   claude-threads set <target> key=value ...       manual override (values parsed as JSON when possible)
   claude-threads pin <target> [--label TEXT]      pin; label defaults to Claude's task summary
   claude-threads unpin <target> | toggle-pin <target>
@@ -75,8 +76,14 @@ CLAUDE_COMMAND = os.environ.get("CLAUDE_THREADS_CLAUDE_COMMAND") or "claude"   #
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9-]+$")
 CLOSE_GRACE_SECONDS = 60
 TRANSCRIPT_CHUNK_BYTES = 256 * 1024
+USAGE_CACHE_FILE = os.path.join(STATE_ROOT, "ccusage-sessions.json")
+USAGE_REFRESH_LOCK_DIR = os.path.join(STATE_ROOT, ".usage-refresh.lock")
+USAGE_CACHE_MAX_AGE_SECONDS = 600
+PROMPT_CACHE_TTL_SECONDS = {"5m": 300, "1h": 3600}
+CACHE_EXPIRING_SECONDS = 90
+INBOX_REFRESH_SECONDS = 10
 AMBER, GREEN, RED, PURPLE, GRAY = "\033[38;2;245;158;11m", "\033[38;2;21;128;61m", "\033[38;2;185;28;28m", "\033[38;2;124;58;237m", "\033[38;2;156;163;175m"
-DIM, RESET = "\033[2m", "\033[0m"
+BOLD, DIM, RESET = "\033[1m", "\033[2m", "\033[0m"
 
 
 def load_config():
@@ -144,6 +151,11 @@ def format_age(epoch_seconds):
         if elapsed_seconds >= unit_seconds:
             return f"{elapsed_seconds // unit_seconds}{unit_name}"
     return "now"
+
+
+def format_duration(seconds):
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    return f"{minutes}m{seconds:02d}s" if minutes < 10 else f"{minutes}m"
 
 
 def shorten_home(path):
@@ -469,6 +481,131 @@ def latest_recap(entries):
     return None
 
 
+def format_token_count(token_count):
+    for threshold, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "k")):
+        if token_count >= threshold:
+            return f"{token_count / threshold:.1f}".rstrip("0").rstrip(".") + suffix
+    return str(token_count)
+
+
+def prompt_cache_state(entries, current_time=None):
+    """(seconds until the prompt cache expires (negative once it has), tokens in context) from the last API call."""
+    for entry in reversed(entries):
+        if entry.get("type") != "assistant" or entry.get("isSidechain"):
+            continue
+        usage = (entry.get("message") or {}).get("usage")
+        request_time = iso_to_epoch(entry.get("timestamp"))
+        if not isinstance(usage, dict) or not request_time:
+            continue
+        context_tokens = sum(usage.get(key) or 0 for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+        if not context_tokens:
+            continue
+        cache_writes = usage.get("cache_creation") or {}
+        ttl_seconds = PROMPT_CACHE_TTL_SECONDS["1h" if cache_writes.get("ephemeral_1h_input_tokens") else "5m"]
+        return request_time + ttl_seconds - (current_time or now_epoch()), context_tokens
+    return None
+
+
+def cache_marker(thread, current_time):
+    """Inbox row marker: green time left while the prompt cache is warm, amber when it's about to expire, gray when cold."""
+    transcript_path = thread.get("transcript_path")
+    try:
+        if not transcript_path or current_time - os.stat(transcript_path).st_mtime > max(PROMPT_CACHE_TTL_SECONDS.values()):
+            return f"{GRAY}◌{RESET}     "
+    except OSError:
+        return f"{GRAY}◌{RESET}     "
+    cache_state = prompt_cache_state(transcript_tail_entries(transcript_path, TRANSCRIPT_CHUNK_BYTES), current_time)
+    seconds_left = cache_state[0] if cache_state else 0
+    if seconds_left <= 0:
+        return f"{GRAY}◌{RESET}     "
+    remaining = f"{seconds_left // 60}m" if seconds_left >= 60 else f"{seconds_left}s"
+    color = AMBER if seconds_left <= CACHE_EXPIRING_SECONDS else GREEN
+    return f"{color}◉ {remaining:<4}{RESET}"
+
+
+def read_usage_cache():
+    try:
+        with open(USAGE_CACHE_FILE) as cache_file:
+            return json.load(cache_file)
+    except (OSError, ValueError):
+        return {}
+
+
+def ccusage_command():
+    if shutil.which("ccusage"):
+        return ["ccusage"]
+    if shutil.which("npx"):
+        return ["npx", "--yes", "ccusage"]
+    return None
+
+
+def command_usage_refresh(arguments):
+    """Cache `ccusage session --json` per session id, for the preview (ccusage is too slow to run per cursor move)."""
+    if arguments[:1] == ["--if-older-than"] and len(arguments) > 1:
+        try:
+            if now_epoch() - os.stat(USAGE_CACHE_FILE).st_mtime < float(arguments[1]):
+                return
+        except FileNotFoundError:
+            pass
+    command = ccusage_command()
+    if not command:
+        raise CommandError("ccusage not found (install it, or node for npx)")
+    try:
+        if time.time() - os.stat(USAGE_REFRESH_LOCK_DIR).st_mtime > 300:
+            os.rmdir(USAGE_REFRESH_LOCK_DIR)
+    except OSError:
+        pass
+    if not acquire_lock(USAGE_REFRESH_LOCK_DIR, timeout_seconds=0, steal_when_stale=False):
+        return
+    try:
+        result = subprocess.run(command + ["session", "--json", "--no-cost"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, timeout=240)
+        try:
+            sessions = json.loads(result.stdout).get("session") or []
+        except ValueError:
+            raise CommandError("ccusage session --json printed no JSON")
+        usage_by_session = {}
+        for session in sessions:
+            if isinstance(session, dict) and session.get("period"):
+                usage_by_session[session["period"]] = {key: session.get(key) for key in (
+                    "totalTokens", "inputTokens", "outputTokens", "cacheReadTokens", "cacheCreationTokens")}
+        temporary_path = f"{USAGE_CACHE_FILE}.{os.getpid()}.tmp"
+        with open(temporary_path, "w") as cache_file:
+            json.dump(usage_by_session, cache_file)
+        os.replace(temporary_path, USAGE_CACHE_FILE)
+    except subprocess.TimeoutExpired:
+        raise CommandError("ccusage timed out")
+    finally:
+        release_lock(USAGE_REFRESH_LOCK_DIR)
+
+
+def refresh_usage_in_background():
+    if ccusage_command():
+        subprocess.Popen([sys.argv[0], "usage-refresh", "--if-older-than", str(USAGE_CACHE_MAX_AGE_SECONDS)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+
+
+def usage_lines(session_id, entries, transcript_alive):
+    lines = []
+    cache_state = prompt_cache_state(entries) if transcript_alive else None
+    if cache_state:
+        seconds_left, context_tokens = cache_state
+        context = f"{format_token_count(context_tokens)} tokens in context"
+        if seconds_left > 0:
+            lines.append(f"  cache    {GREEN}warm, {format_duration(seconds_left)} left{RESET} · {context}")
+        else:
+            lines.append(f"  cache    {GRAY}cold{RESET} (expired {format_age(now_epoch() + seconds_left)} ago) · "
+                         f"next prompt re-writes {context}")
+    session_usage = read_usage_cache().get(session_id)
+    if session_usage:
+        cache_reads = session_usage.get("cacheReadTokens") or 0
+        prompt_tokens = cache_reads + (session_usage.get("cacheCreationTokens") or 0) + (session_usage.get("inputTokens") or 0)
+        hit_rate = f" · {cache_reads * 100 // prompt_tokens}% of input from cache" if prompt_tokens else ""
+        lines.append(f"  usage    {format_token_count(session_usage.get('totalTokens') or 0)} tokens{hit_rate}")
+    return lines
+
+
 def command_show(arguments):
     session_id, _ = resolve_target(arguments[0] if arguments else "")
     thread = load_thread(session_id) or {"session_id": session_id}
@@ -489,10 +626,13 @@ def command_show(arguments):
         if value:
             print(f"  {label:<8} {value}")
     transcript_path = thread.get("transcript_path")
-    if transcript_path and not os.path.exists(transcript_path):
+    transcript_alive = bool(transcript_path) and os.path.exists(transcript_path)
+    entries = transcript_tail_entries(transcript_path) if transcript_alive else []
+    for line in usage_lines(session_id, entries, transcript_alive):
+        print(line)
+    if transcript_path and not transcript_alive:
         print(f"  {RED}transcript deleted; not resumable{RESET}")
-    elif transcript_path:
-        entries = transcript_tail_entries(transcript_path)
+    elif transcript_alive:
         recap = latest_recap(entries)
         if recap:
             text, recap_time, prompts_after = recap
@@ -1625,19 +1765,21 @@ def inbox_rows(view):
         if session_id in parked_job_of:
             job_location = window_locations.get(parked_job_of[session_id], ("",))[0]
             where += f"  + job{' in ' + job_location if job_location else ' in the background'}"
-        rows.append(f"thread:{session_id}\t{pin_mark}{status_glyph} {format_age(thread.get('last_activity_at')):>4}  {tag}"
+        rows.append(f"thread:{session_id}\t{pin_mark}{status_glyph} {format_age(thread.get('last_activity_at')):>4} "
+                    f"{cache_marker(thread, current_time)} {tag}"
                     f"{name}  {DIM}{where}  {shorten_home(thread.get('cwd'))}  {thread.get('git_branch') or ''}{RESET}")
     return rows
 
 
 def inbox_footer(view):
     visible_threads, hidden_snoozed_count = inbox_selection(view)
-    view_strip = "  ".join(f"[{name}]" if name == view else name for name in INBOX_VIEWS)
+    view_strip = "  ".join(f"{BOLD}[{name}]{RESET}" if name == view else name for name in INBOX_VIEWS)
     if view == "inbox":
         counts = f"{len(visible_threads)} active" + (f", {hidden_snoozed_count} snoozed" if hidden_snoozed_count else "")
     else:
         counts = f"{len(visible_threads)} {view}"
-    return f"{view_strip}   tab / shift-tab   ·   ctrl-/ preview   ·   {counts}"
+    cache_legend = f"cache {GREEN}◉{RESET} warm {AMBER}◉{RESET} expiring {GRAY}◌{RESET} cold"
+    return f"{view_strip}   ·   {counts}\ntab / shift-tab   ·   ctrl-/ preview\n{cache_legend}"
 
 
 def current_inbox_view(arguments):
@@ -1714,6 +1856,37 @@ def fzf_version_problem():
             f"(install.sh installs a current one from github.com/junegunn/fzf)")
 
 
+def fzf_supports(fzf_path, option):
+    try:
+        help_text = subprocess.run([fzf_path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+    except OSError:
+        return False
+    return option in help_text
+
+
+def start_inbox_refresher(port, api_key, stop_event):
+    """Reload the open inbox every few seconds so cache countdowns stay current (fzf has no timer of its own)."""
+    import threading
+    import urllib.request
+
+    def refresh_loop():
+        while not stop_event.wait(INBOX_REFRESH_SECONDS):
+            request = urllib.request.Request(f"http://127.0.0.1:{port}", method="POST", headers={"X-Api-Key": api_key},
+                                             data=b"reload(claude-threads inbox --rows)+refresh-preview")
+            try:
+                urllib.request.urlopen(request, timeout=2).close()
+            except OSError:
+                pass
+
+    threading.Thread(target=refresh_loop, daemon=True).start()
+
+
+def free_local_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
 def command_inbox(arguments):
     view = current_inbox_view(arguments)
     target = arguments[1] if len(arguments) > 1 else ""
@@ -1761,13 +1934,19 @@ def command_inbox(arguments):
     if fzf_problem:
         raise CommandError(fzf_problem)
     command_sweep(["--if-older-than", str(INBOX_SWEEP_MAX_AGE_SECONDS)])
+    refresh_usage_in_background()
     if not all_threads():
         notify("Inbox zero: no Claude threads yet")
         return
     rows = inbox_rows("inbox")
     reload_rows = "reload(claude-threads inbox --rows)"
+    import secrets
+    import threading
+    listen_port, api_key, stop_refreshing = free_local_port(), secrets.token_hex(16), threading.Event()
+    tracking_options = ["--track", "--id-nth=1"] if fzf_supports(fzf_command(), "--id-nth") else []
+    start_inbox_refresher(listen_port, api_key, stop_refreshing)
     fzf = subprocess.run(
-        [fzf_command(), "--ansi", "--delimiter=\t", "--with-nth=2", "--no-sort", "--layout=reverse",
+        [fzf_command(), *tracking_options, f"--listen=127.0.0.1:{listen_port}", "--ansi", "--delimiter=\t", "--with-nth=2", "--no-sort", "--layout=reverse",
          "--prompt", INBOX_VIEW_PROMPTS["inbox"], "--header", INBOX_VIEW_HEADERS["inbox"],
          "--footer", inbox_footer("inbox"),
          "--bind", "load:transform-footer(claude-threads inbox --footer)",
@@ -1780,7 +1959,9 @@ def command_inbox(arguments):
          "--bind", "ctrl-x:transform(claude-threads inbox --ctrl-x-bind {1})",
          "--wrap=word", "--bind", "ctrl-/:change-preview-window(down,45%|hidden|right,40%)",
          "--preview", "claude-threads show {1}", "--preview-window=right,40%,wrap"],
-        input="\n".join(rows) + ("\n" if rows else ""), stdout=subprocess.PIPE, text=True)
+        input="\n".join(rows) + ("\n" if rows else ""), stdout=subprocess.PIPE, text=True,
+        env={**os.environ, "FZF_API_KEY": api_key})
+    stop_refreshing.set()
     selection = fzf.stdout.strip()
     if selection:
         open_or_explain(selection.split("\t", 1)[0])
@@ -1804,6 +1985,7 @@ COMMANDS = {
     "snooze": command_snooze, "wake": command_wake, "wake-due": command_wake_due,
     "settle": command_settle, "unsettle": command_unsettle,
     "delete": command_delete, "prune": command_prune, "sweep": command_sweep, "inbox": command_inbox,
+    "usage-refresh": command_usage_refresh,
     "snapshot": command_snapshot, "restore": command_restore,
 }
 
