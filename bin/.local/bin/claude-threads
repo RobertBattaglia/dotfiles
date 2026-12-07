@@ -22,8 +22,10 @@ Usage:
   claude-threads snooze-prompt <window_id> [client]   tmux prompt pre-filled with the last snooze (<prefix>Z)
   claude-threads wake <target>
   claude-threads wake-due                         wake threads whose snooze has expired (called by claude-threads-tick)
-  claude-threads settle <target> [--kill] [--confirm]   done with it: leaves active views, stays searchable/resumable
-                                                  (--confirm asks y/n on the terminal first)
+  claude-threads settle <target> [--kill] [--confirm] [--reason TEXT]
+                                                  done with it: leaves active views, stays searchable/resumable
+                                                  (--confirm asks y/n on the terminal first; --reason defaults to manual,
+                                                  and re-settling keeps the first reason)
   claude-threads unsettle <target>
   claude-threads delete <target> [--yes]          PERMANENT: removes the registry entry, transcript, subagent logs,
                                                   file history; settled, closed threads only; asks twice unless --yes
@@ -1049,6 +1051,14 @@ def confirm_on_terminal(question):
 def command_settle(arguments):
     should_kill_window = "--kill" in arguments
     should_confirm = "--confirm" in arguments
+    arguments = list(arguments)
+    settle_reason = "manual"
+    if "--reason" in arguments:
+        reason_index = arguments.index("--reason")
+        if reason_index + 1 >= len(arguments) or not arguments[reason_index + 1].strip():
+            raise CommandError("usage: claude-threads settle <target> [--kill] [--confirm] [--reason TEXT]")
+        settle_reason = arguments[reason_index + 1].strip()
+        del arguments[reason_index:reason_index + 2]
     positional_arguments = [argument for argument in arguments if argument not in ("--kill", "--confirm")]
     session_id, window_id = resolve_target(positional_arguments[0] if positional_arguments else "")
     # --kill closes every window holding the session (it can be open in more than one), plus the one targeted.
@@ -1072,7 +1082,7 @@ def command_settle(arguments):
 
     def apply_settle(thread):
         thread.update(settled=True, settled_at=thread.get("settled_at") or now_epoch(),
-                      settled_reason=thread.get("settled_reason") or "manual", snoozed_until=None, snooze_news=None)
+                      settled_reason=thread.get("settled_reason") or settle_reason, snoozed_until=None, snooze_news=None)
 
     thread = update_thread(session_id, apply_settle)   # pins are kept: settling only leaves active views
     window_id = window_id or live_window_of(session_id, thread)
