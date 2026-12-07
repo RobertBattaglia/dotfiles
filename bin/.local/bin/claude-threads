@@ -1939,10 +1939,11 @@ def command_inbox(arguments):
     tracking_options = ["--track", "--id-nth=1"] if fzf_supports(fzf_command(), "--id-nth") else []
     start_inbox_refresher(listen_port, api_key, stop_refreshing)
     fzf = subprocess.run(
-        [fzf_command(), *tracking_options, f"--listen=127.0.0.1:{listen_port}", "--ansi", "--delimiter=\t", "--with-nth=2", "--no-sort", "--layout=reverse",
+        [fzf_command(), *tracking_options, f"--listen=127.0.0.1:{listen_port}", "--ansi", "--delimiter=\t", "--with-nth=2", "--tiebreak=index", "-i", "--layout=reverse",
          "--prompt", INBOX_VIEW_PROMPTS["inbox"], "--header", INBOX_VIEW_HEADERS["inbox"],
          "--footer", inbox_footer("inbox"),
          "--bind", "load:transform-footer(claude-threads inbox --footer)",
+         "--bind", "change:first",   # --track would otherwise keep the cursor on the old row while typing
          "--bind", "tab:transform(claude-threads inbox --cycle next)",
          "--bind", "shift-tab:transform(claude-threads inbox --cycle previous)",
          "--bind", f"ctrl-s:execute(claude-threads inbox --settle-key {{1}})+{reload_rows}",
