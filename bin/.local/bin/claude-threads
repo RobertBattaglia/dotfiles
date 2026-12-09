@@ -18,10 +18,13 @@ Usage:
                                                   session it was last in (recreated if gone; --session overrides)
   claude-threads snooze <target> [when...]        30m 2h 1h30m 3d 1w 45 | 14:30 9am | tomorrow [8am] | mon [10am]
                                                   | tonight [8] | today 4pm ; empty = last snooze used (first time 4h);
-                                                  wake/off/0 wakes
+                                                  wake/off/0 wakes. A snooze of SNOOZE_CLOSE_HOURS or more closes the
+                                                  window once Claude is idle; the timer wake resumes it in a new one
   claude-threads snooze-prompt <window_id> [client]   tmux prompt pre-filled with the last snooze (<prefix>Z)
   claude-threads wake <target>
   claude-threads wake-due                         wake threads whose snooze has expired (called by claude-threads-tick)
+  claude-threads close-snoozed <target> [--after SECONDS]   close a long-snoozed thread's window if Claude is idle
+                                                  (the hook runs this when a long-snoozed turn finishes)
   claude-threads settle <target> [--kill] [--confirm] [--reason TEXT]
                                                   done with it: leaves active views, stays searchable/resumable
                                                   (--confirm asks y/n on the terminal first; --reason defaults to manual,
@@ -45,6 +48,8 @@ Environment / config ($STATE/claude-threads/config, KEY=VALUE lines; env wins):
   CLAUDE_SNOOZE_MORNING_HOUR (MORNING_HOUR)    hour used for "tomorrow" / weekdays with no time (default 9)
   CLAUDE_THREADS_PRUNE_EMPTY_HOURS (PRUNE_EMPTY_HOURS)   sweep deletes empty/unresumable closed threads idle this long
                                                   (default 1; 0 turns auto-pruning off)
+  CLAUDE_THREADS_SNOOZE_CLOSE_HOURS (SNOOZE_CLOSE_HOURS)   snoozes this long close the window while idle
+                                                  (default 8; 0 never closes)
 """
 import datetime
 import glob
@@ -103,6 +108,7 @@ CONFIG = load_config()
 SETTLE_DAYS = float(os.environ.get("CLAUDE_THREADS_SETTLE_DAYS") or CONFIG.get("SETTLE_DAYS") or 3)
 PRUNE_EMPTY_HOURS = float(os.environ.get("CLAUDE_THREADS_PRUNE_EMPTY_HOURS") or CONFIG.get("PRUNE_EMPTY_HOURS") or 1)
 MORNING_HOUR = int(os.environ.get("CLAUDE_SNOOZE_MORNING_HOUR") or CONFIG.get("MORNING_HOUR") or 9)
+SNOOZE_CLOSE_HOURS = float(os.environ.get("CLAUDE_THREADS_SNOOZE_CLOSE_HOURS") or CONFIG.get("SNOOZE_CLOSE_HOURS") or 8)
 
 
 def now_epoch():
@@ -784,7 +790,7 @@ def existing_directory(path):
 
 def attach_thread_to_window(session_id, thread, window_id):
     """Point the registry at a freshly created window and mirror the thread's markers onto it."""
-    update_thread(session_id, lambda thread: thread.update(tmux_window_id=window_id))
+    update_thread(session_id, lambda thread: thread.update(tmux_window_id=window_id, snooze_closes_window=None))
     mirror_to_window(session_id, load_thread(session_id), window_id)
 
 
@@ -940,15 +946,20 @@ def command_snooze(arguments):
         raise CommandError(f"Can't parse '{specification}' (try 30m, 2h, 14:30, tomorrow 9am, mon)")
     remember_snooze_spec(specification)
 
+    closes_window = SNOOZE_CLOSE_HOURS > 0 and wake_epoch - now_epoch() >= SNOOZE_CLOSE_HOURS * 3600
+
     def apply_snooze(thread):
-        thread.update(snoozed_until=wake_epoch, snoozed_at=now_epoch(), snooze_news=None)
+        thread.update(snoozed_until=wake_epoch, snoozed_at=now_epoch(), snooze_news=None,
+                      snooze_closes_window=closes_window or None)
         if thread.get("settled"):
             thread.update(settled=False, settled_at=None, settled_reason=None, unsettled_at=now_epoch())
 
     thread = update_thread(session_id, apply_snooze)
     mirror_to_window(session_id, thread, window_id)
     recompute_next_wake()
-    notify(f"Snoozed until {format_clock(wake_epoch, True)}")
+    window_closed = closes_window and close_snoozed_window(session_id)
+    notify(f"Snoozed until {format_clock(wake_epoch, True)}" + ("; window closed" if window_closed
+           else "; window closes when Claude is idle" if closes_window else ""))
 
 
 def snooze_question(thread):
@@ -979,13 +990,68 @@ def read_line_from_terminal(prompt):
         return None
 
 
+def snoozed_window_close_blocker(session_id, thread):
+    """Why the thread's window must stay open for now (None when it can close)."""
+    if not is_snoozed(thread, now_epoch()) or not thread.get("snooze_closes_window"):
+        return "not on a long snooze"
+    if thread.get("live_state") in ("running", "waiting") or thread.get("outcome") == "needs_approval":
+        return "Claude is mid-turn"
+    if thread.get("outcome_detail") == "background_pending":
+        return "background tasks are running"
+    live_sessions = live_claude_processes()
+    if (live_sessions.get(session_id) or {}).get("kind") == "bg" or session_id in parked_job_parents(live_sessions).values():
+        return "a background job is attached"
+    return None
+
+
+def close_snoozed_window(session_id):
+    """Close the Claude pane of a long-snoozed idle thread (its window too, when that's the only pane).
+    The wake reopens it. Returns True if something was closed."""
+    thread = load_thread(session_id) or {}
+    if snoozed_window_close_blocker(session_id, thread):
+        return False
+    window_id = live_window_of(session_id, thread)
+    pane_id = thread.get("tmux_pane")
+    if not window_id or not pane_id or tmux("display", "-p", "-t", pane_id, "#{window_id}") != window_id:
+        return False
+    is_only_pane = tmux("display", "-p", "-t", window_id, "#{window_panes}") == "1"
+    tmux("kill-window", "-t", window_id) if is_only_pane else tmux("kill-pane", "-t", pane_id)
+    return True
+
+
+def command_close_snoozed(arguments):
+    if not arguments:
+        raise CommandError("usage: claude-threads close-snoozed <target> [--after SECONDS]")
+    session_id, _ = resolve_target(arguments[0])
+    if "--after" in arguments[1:-1]:
+        time.sleep(float(arguments[arguments.index("--after") + 1]))   # let Claude finish writing the turn
+    close_snoozed_window(session_id)
+
+
+def reopen_woken_thread(session_id, thread):
+    """New detached window resuming a thread whose snooze closed its window. Returns the window id or None."""
+    try:
+        launch_directory, resume_command = resume_launch(session_id, thread)
+    except CommandError as error:
+        notify(f"claude-threads: {thread_title(thread)} woke but can't reopen: {error}")
+        return None
+    new_window_id = new_window_in_session(thread.get("tmux_session_name"), launch_directory, resume_command,
+                                          reopen_window_name(thread))
+    if new_window_id:
+        attach_thread_to_window(session_id, thread, new_window_id)
+    return new_window_id
+
+
 def wake_thread(session_id, wake_reason):
     previous = load_thread(session_id) or {}
     snooze_news = previous.get("snooze_news")
     thread = update_thread(session_id, lambda thread: thread.update(
         snoozed_until=None, snooze_news=None, snooze_woke_at=now_epoch(),
-        snooze_woke_reason=wake_reason, snooze_woke_with_news=snooze_news))
+        snooze_woke_reason=wake_reason, snooze_woke_with_news=snooze_news, snooze_closes_window=None))
     window_id = live_window_of(session_id, thread)
+    if not window_id and wake_reason == "timer" and previous.get("snooze_closes_window"):
+        window_id = reopen_woken_thread(session_id, thread)
+        thread = load_thread(session_id) or thread
     mirror_to_window(session_id, thread, window_id)
     if window_id and wake_reason == "timer":
         # Snooze means "remind me later": bring the window back as your turn unless Claude is mid-turn.
@@ -1082,7 +1148,8 @@ def command_settle(arguments):
 
     def apply_settle(thread):
         thread.update(settled=True, settled_at=thread.get("settled_at") or now_epoch(),
-                      settled_reason=thread.get("settled_reason") or settle_reason, snoozed_until=None, snooze_news=None)
+                      settled_reason=thread.get("settled_reason") or settle_reason, snoozed_until=None, snooze_news=None,
+                      snooze_closes_window=None)
 
     thread = update_thread(session_id, apply_settle)   # pins are kept: settling only leaves active views
     window_id = window_id or live_window_of(session_id, thread)
@@ -1976,6 +2043,7 @@ COMMANDS = {
     "pin": command_pin, "unpin": command_unpin, "toggle-pin": command_toggle_pin,
     "open": command_open, "snooze-prompt": command_snooze_prompt,
     "snooze": command_snooze, "wake": command_wake, "wake-due": command_wake_due,
+    "close-snoozed": command_close_snoozed,
     "settle": command_settle, "unsettle": command_unsettle,
     "delete": command_delete, "prune": command_prune, "sweep": command_sweep, "inbox": command_inbox,
     "usage-refresh": command_usage_refresh,

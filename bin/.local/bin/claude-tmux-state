@@ -127,7 +127,7 @@ case "$transition" in
 esac
 
 # ---- Write the registry (atomic, under the shared per-thread mkdir lock used by claude-threads)
-is_pinned=0 is_snoozed=$window_is_snoozed snooze_label="" has_snooze_news=0 is_settled=$window_is_settled recorded_outcome=""
+is_pinned=0 is_snoozed=$window_is_snoozed snooze_label="" has_snooze_news=0 is_settled=$window_is_settled recorded_outcome="" closes_when_idle=0
 if [[ -n "$session_id" && "$session_id" =~ ^[A-Za-z0-9-]+$ ]]; then
   git_branch=""
   if [[ ( "$hook_event" == SessionStart || "$hook_event" == UserPromptSubmit ) && -d "$hook_cwd" ]]; then
@@ -172,11 +172,18 @@ if [[ -n "$session_id" && "$session_id" =~ ^[A-Za-z0-9-]+$ ]]; then
               (if (.snoozed_until // 0) > $now then (.snoozed_until | strflocaltime("%a %H:%M")) else "" end),
               (if .snooze_news then "1" else "0" end),
               (if .settled == true then "1" else "0" end),
-              (.outcome // "") ] | join($sep))
+              (.outcome // ""),
+              (if .snooze_closes_window == true and (.snoozed_until // 0) > $now then "1" else "0" end) ] | join($sep))
     ' <<<"$existing_thread" 2>/dev/null); then
     temp_path="$thread_path.tmp.$$"
     if head -n 1 <<<"$registry_output" >"$temp_path"; then mv -f "$temp_path" "$thread_path"; else rm -f "$temp_path"; fi
-    IFS=$field_separator read -r is_pinned is_snoozed snooze_label has_snooze_news is_settled recorded_outcome < <(tail -n 1 <<<"$registry_output")
+    IFS=$field_separator read -r is_pinned is_snoozed snooze_label has_snooze_news is_settled recorded_outcome closes_when_idle \
+      < <(tail -n 1 <<<"$registry_output")
+  fi
+
+  # A long snooze closes the window once the turn is over (claude-threads re-checks; the wake reopens it).
+  if [[ "$closes_when_idle" == 1 && ( "$transition" == done || "$transition" == failed ) && "$outcome_detail" != background_pending ]]; then
+    nohup "$HOME/.local/bin/claude-threads" close-snoozed "$session_id" --after 3 >/dev/null 2>&1 &
   fi
 
   # Keep the registry reconciled (closed detection, auto-settle) at most hourly while Claude is in use.
